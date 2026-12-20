@@ -1,0 +1,31 @@
+{
+  "expo": {
+    "name": "Secret Santa, Sorted",
+    "slug": "secret-santa-sorted",
+    "scheme": "secretsantasorted",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "dark",
+    "backgroundColor": "#06231C",
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "dev.winterhacks.secretsantasorted"
+    },
+    "android": {
+      "package": "dev.winterhacks.secretsantasorted",
+      "edgeToEdgeEnabled": true
+    },
+    "web": {
+      "bundler": "metro",
+      "output": "single",
+      "name": "Secret Santa, Sorted",
+      "shortName": "Santa Sorted",
+      "themeColor": "#06231C",
+      "backgroundColor": "#06231C"
+    },
+    "plugins": ["expo-router"],
+    "experiments": {
+      "typedRoutes": false
+    }
+  }
+}

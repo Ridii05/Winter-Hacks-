@@ -1,0 +1,268 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >-
+  Secret Santa, Sorted — privacy-first API for Winter Hacks 2026.
+  HTTP API + single Lambda (Hono) + DynamoDB + Cognito + SES + Bedrock + daily
+  EventBridge reminder schedule. Optional: the app runs 100% locally without
+  deploying any of this.
+
+Parameters:
+  # No defaults on purpose: a default would be public (it lives in this repo)
+  # and anyone could forge session tokens. Generate random values at deploy time:
+  #   node -e "console.log(require('crypto').randomBytes(24).toString('hex'))"
+  AuthSecret:
+    Type: String
+    NoEcho: true
+    MinLength: 32
+    Description: HMAC secret (>= 32 chars, random) for session tokens. No default - you must supply one.
+  InternalSecret:
+    Type: String
+    NoEcho: true
+    MinLength: 32
+    Description: Shared secret (>= 32 chars, random) for POST /api/internal/reminders. No default - you must supply one.
+  SenderEmail:
+    Type: String
+    AllowedPattern: "^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$"
+    Description: Verified SES sender address (CloudFormation creates an SES EmailIdentity and sends a verification email).
+  AllowDemoAuth:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: Expose /api/demo/* and /api/auth/demo persona switching. Set "false" for a public production deploy.
+  CorsOrigins:
+    Type: String
+    Default: "*"
+    # "*" is fine for first-deploy testing. After the Amplify site exists, redeploy
+    # with CorsOrigins=https://main.<app-id>.amplifyapp.com to lock it down.
+    Description: Comma-separated allowed origins (for Expo Web / a hosted web build).
+  BedrockModelId:
+    Type: String
+    Default: anthropic.claude-3-5-haiku-20241022-v1:0
+    Description: Amazon Bedrock model ID used by the Gift Elf (falls back to offline ideas if unavailable).
+  EnableBedrock:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: Invoke Amazon Bedrock for Gift Elf ideas (needs model access in your region and is metered). Default "false" = free offline curator.
+  ReminderSchedule:
+    Type: String
+    Default: cron(0 3 * * ? *)
+    Description: EventBridge schedule for spoiler-free shipping reminders (UTC, deduped per participant/day).
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Single-table DynamoDB: one item per room
+  #   PK = ROOM#<CODE>, SK = META, GSI1PK = ROOM, GSI1SK = <CODE>
+  # ---------------------------------------------------------------------------
+  RoomsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "${AWS::StackName}-rooms"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: PK
+          AttributeType: S
+        - AttributeName: SK
+          AttributeType: S
+        - AttributeName: GSI1PK
+          AttributeType: S
+        - AttributeName: GSI1SK
+          AttributeType: S
+      KeySchema:
+        - AttributeName: PK
+          KeyType: HASH
+        - AttributeName: SK
+          KeyType: RANGE
+      GlobalSecondaryIndexes:
+        - IndexName: GSI1
+          KeySchema:
+            - AttributeName: GSI1PK
+              KeyType: HASH
+            - AttributeName: GSI1SK
+              KeyType: RANGE
+          Projection:
+            ProjectionType: INCLUDE
+            NonKeyAttributes:
+              - code
+              - updatedAt
+      SSESpecification:
+        SSEEnabled: true
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+
+  # ---------------------------------------------------------------------------
+  # Cognito (identity blueprint). AuthService verifies RS256 Cognito ID tokens
+  # when COGNITO_USER_POOL_ID / COGNITO_CLIENT_ID are present, alongside the
+  # HMAC session tokens issued by /auth/demo and /join.
+  # ---------------------------------------------------------------------------
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub "${AWS::StackName}-users"
+      UsernameAttributes:
+        - email
+      AutoVerifiedAttributes:
+        - email
+      MfaConfiguration: OPTIONAL
+      EnabledMfas:
+        - SOFTWARE_TOKEN_MFA
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 10
+          RequireLowercase: true
+          RequireUppercase: true
+          RequireNumbers: true
+          RequireSymbols: false
+      Schema:
+        - Name: participant_id
+          AttributeDataType: String
+          Mutable: true
+          Required: false
+        - Name: room_code
+          AttributeDataType: String
+          Mutable: true
+          Required: false
+      AccountRecoverySetting:
+        RecoveryMechanisms:
+          - Name: verified_email
+            Priority: 1
+
+  UserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      UserPoolId: !Ref UserPool
+      ClientName: !Sub "${AWS::StackName}-app"
+      GenerateSecret: false
+      ExplicitAuthFlows:
+        - ALLOW_USER_SRP_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+      PreventUserExistenceErrors: ENABLED
+      AccessTokenValidity: 60
+      IdTokenValidity: 60
+      RefreshTokenValidity: 7
+      TokenValidityUnits:
+        AccessToken: minutes
+        IdToken: minutes
+        RefreshToken: days
+
+  # ---------------------------------------------------------------------------
+  # SES sender identity (verification email is sent on create)
+  # ---------------------------------------------------------------------------
+  SenderIdentity:
+    Type: AWS::SES::EmailIdentity
+    Properties:
+      EmailIdentity: !Ref SenderEmail
+
+  # ---------------------------------------------------------------------------
+  # HTTP API
+  # ---------------------------------------------------------------------------
+  HttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      Name: !Sub "${AWS::StackName}-api"
+      StageName: $default
+      CorsConfiguration:
+        AllowOrigins: !Split [",", !Ref CorsOrigins]
+        AllowMethods:
+          - GET
+          - POST
+          - PUT
+          - PATCH
+          - DELETE
+          - OPTIONS
+        AllowHeaders:
+          - Content-Type
+          - Authorization
+          - X-Internal-Secret
+
+  # ---------------------------------------------------------------------------
+  # One Lambda for everything:
+  #   - API Gateway HTTP API events (have requestContext) → Hono app
+  #   - EventBridge schedule events (no requestContext) → daily reminders
+  # Bundle first with `npm run build:lambda` (esbuild CJS → infra/lambda-dist).
+  # ---------------------------------------------------------------------------
+  ApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-api"
+      Description: Secret Santa, Sorted API + scheduled reminder job
+      CodeUri: lambda-dist/
+      Handler: lambda.handler
+      Runtime: nodejs22.x
+      Architectures:
+        - arm64
+      MemorySize: 512
+      Timeout: 29
+      Environment:
+        Variables:
+          NODE_ENV: production
+          STORAGE: dynamo
+          TABLE_NAME: !Ref RoomsTable
+          ALLOW_DEMO_AUTH: !Ref AllowDemoAuth
+          AUTH_SECRET: !Ref AuthSecret
+          INTERNAL_SECRET: !Ref InternalSecret
+          CORS_ORIGINS: !Ref CorsOrigins
+          BEDROCK_ENABLED: !Ref EnableBedrock
+          BEDROCK_MODEL_ID: !Ref BedrockModelId
+          SES_ENABLED: "true"
+          SES_FROM_EMAIL: !Ref SenderEmail
+          COGNITO_USER_POOL_ID: !Ref UserPool
+          COGNITO_CLIENT_ID: !Ref UserPoolClient
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref RoomsTable
+        - Statement:
+            - Sid: SendTransactionalEmail
+              Effect: Allow
+              Action:
+                - ses:SendEmail
+                - ses:SendRawEmail
+              Resource:
+                - !Sub "arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:identity/${SenderEmail}"
+            - Sid: GiftElfBedrock
+              Effect: Allow
+              Action:
+                - bedrock:InvokeModel
+              Resource:
+                - !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/${BedrockModelId}"
+      Events:
+        ApiRoot:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /
+            Method: ANY
+        ApiProxy:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /{proxy+}
+            Method: ANY
+        DailyReminderSchedule:
+          Type: Schedule
+          Properties:
+            Name: !Sub "${AWS::StackName}-daily-reminders"
+            Description: Daily spoiler-free shipping reminders (no requestContext → reminder branch in lambda.ts)
+            Schedule: !Ref ReminderSchedule
+            Enabled: true
+            Input: '{"source":"secret-santa-sorted.reminders"}'
+
+Outputs:
+  ApiUrl:
+    Description: HTTP API base URL — set EXPO_PUBLIC_API_URL to this for a hosted mobile/web build.
+    Value: !GetAtt HttpApi.ApiEndpoint
+  ApiFunctionName:
+    Description: Lambda function name (invoke manually with an EventBridge-shaped event to run reminders)
+    Value: !Ref ApiFunction
+  RoomsTableName:
+    Description: DynamoDB table (STORAGE=dynamo, TABLE_NAME)
+    Value: !Ref RoomsTable
+  UserPoolId:
+    Description: Cognito user pool ID (COGNITO_USER_POOL_ID)
+    Value: !Ref UserPool
+  UserPoolClientId:
+    Description: Cognito app client ID (COGNITO_CLIENT_ID)
+    Value: !Ref UserPoolClient
+  SenderEmail:
+    Description: SES sender identity (verify the email link before sending)
+    Value: !Ref SenderEmail

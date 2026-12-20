@@ -1,0 +1,20 @@
+version: 1
+frontend:
+  phases:
+    preBuild:
+      commands:
+        # Expo SDK 58 works on Node 20/22. Set the Amplify build image to Node 22
+        # in the Amplify console if your app settings allow it.
+        - npm ci
+    build:
+      commands:
+        # EXPO_PUBLIC_API_URL must be set in Amplify Environment variables,
+        # e.g. https://<api-id>.execute-api.us-east-1.amazonaws.com
+        - npm run bundle:web
+  artifacts:
+    baseDirectory: apps/mobile/dist
+    files:
+      - "**/*"
+  cache:
+    paths:
+      - node_modules/**/*

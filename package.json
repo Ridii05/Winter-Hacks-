@@ -1,0 +1,33 @@
+{
+  "name": "secret-santa-sorted",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Privacy-first, cross-city Secret Santa — Winter Hacks 2026",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "dev": "node scripts/dev.mjs",
+    "dev:api": "npm run dev -w @secret-santa/api",
+    "dev:mobile": "npm run start -w @secret-santa/mobile",
+    "web": "npm run web -w @secret-santa/mobile",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "seed": "npm run seed -w @secret-santa/api",
+    "build:core": "npm run build -w @secret-santa/core",
+    "build:lambda": "node scripts/build-lambda.mjs",
+    "bundle:web": "npm run export:web -w @secret-santa/mobile"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "concurrently": "^9.1.2",
+    "esbuild": "^0.24.2",
+    "typescript": "^5.7.2",
+    "vitest": "^2.1.8"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
